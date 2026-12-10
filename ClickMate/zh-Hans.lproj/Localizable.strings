@@ -295,7 +295,7 @@
 "permissions.diskAccessStatusUnavailable" = "无法探测";
 "permissions.diskAccessStatusUnknown" = "未知";
 "permissions.temporarySignatureWarning" = "当前构建没有稳定的正式签名身份；重新安装或重新构建后，macOS 可能要求再次授权辅助功能、录屏和完全磁盘访问。";
-"permissions.sharedContainerUnavailable" = "当前构建没有 App Group。明确选择的文件夹可通过独立通道同步；其他 Finder 菜单配置使用默认值，扩展状态与目录覆盖在此无法验证。";
+"permissions.sharedContainerUnavailable" = "当前构建没有 App Group。Finder 菜单设置和明确选择的文件夹通过本机通道同步。此处无法验证扩展状态和目录覆盖范围。";
 "permissions.finderRuntimeUnavailableStatus" = "当前构建不支持扩展状态共享";
 "permissions.fullDiskAccessManualVerificationStatus" = "系统管理 · 未验证";
 "permissions.fullDiskAccessManualVerificationDetail" = "请在系统设置 → 隐私与安全性 → 完全磁盘访问权限中确认 ClickMate。修改后退出并重新打开 ClickMate，再重新加载 Finder 扩展。进程重启和文件操作成功均不能证明完全磁盘访问已授权；文件操作仅验证目标目录。";

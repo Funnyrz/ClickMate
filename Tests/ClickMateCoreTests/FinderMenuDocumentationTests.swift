@@ -7,6 +7,118 @@ import XCTest
 /// registering observers, or dispatching any file operation.
 @MainActor
 final class FinderMenuDocumentationTests: XCTestCase {
+    func testFinderMenuFollowsSavedLayoutWithoutSharedPreferences() throws {
+        let directory = try menuFixtureDirectory()
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("clickmate-menu-layout-tests-\(UUID().uuidString)"))
+        let cacheURL = directory.appendingPathComponent("finder-menu-cache.json")
+        defer { pasteboard.clearContents() }
+        let oldLanguage = L10n.languageProvider
+        L10n.languageProvider = { .english }
+        defer { L10n.languageProvider = oldLanguage }
+
+        let settings = PreferencesStore(fileURL: directory.appendingPathComponent("main-app.json"), publishFinderMenu: {
+            _ = FinderMenuSyncStore.publish(preferences: $0, pasteboardName: pasteboard.name)
+        })
+        let extensionSettings = demoStore(in: directory, language: .english)
+        let reader = FinderMenuSyncStore.Reader(cacheFileURL: cacheURL, pasteboardName: pasteboard.name)
+        let finder = FinderSync(documentationStore: extensionSettings, loadFinderMenuSnapshot: reader.snapshot)
+        let selected = directory.appendingPathComponent("Selected.xlsx")
+        let context = FinderMenuContext(kind: .items, selectedURLs: [selected], targetedURL: directory)
+        let appTitle = L10n.string("app.name")
+        let newFileTitle = MenuCommandGroup.newFile.title
+        let defaultMenu = finder.documentationMenu(context: context)
+        XCTAssertNotNil(defaultMenu.items.first { $0.title == newFileTitle }?.submenu)
+        XCTAssertFalse(defaultMenu.items.contains { $0.title == appTitle || $0.title == "New docx" })
+
+        let docx = FileTemplate(id: "custom-docx", displayName: "docx", fileExtension: "docx", defaultBasename: "Document", contents: "")
+        let xlsx = FileTemplate(id: "custom-xlsx", displayName: "xlsx", fileExtension: "xlsx", defaultBasename: "Workbook", contents: "")
+        settings.preferences.templates.insert(contentsOf: [docx, xlsx], at: 0)
+        settings.preferences.foldedMenuGroups = [.newFile]
+        settings.preferences.topLevelShortcutTemplateIDs = [docx.id, xlsx.id, "txt", "md", "py"]
+        settings.preferences.menuCommandOrder = ClickMatePreferences.normalizedMenuCommandOrder([.copyFilename, .copyPOSIXPath, .newFile])
+        settings.preferences.topLevelShortcutCommands = [.copyFilename, .copyShellPath]
+        settings.preferences.enabledCommands.remove(.copyShellPath)
+        settings.waitForPendingSaves()
+
+        let configuredMenu = finder.documentationMenu(context: context)
+        let expectedShortcuts = ["New docx", "New xlsx", "New Text File", "New Markdown", "New Python"]
+        XCTAssertEqual(
+            Array(configuredMenu.items.map(\.title).prefix(7)),
+            [MenuCommand.copyFilename.title, MenuCommandGroup.copy.title] + expectedShortcuts
+        )
+        XCTAssertFalse(configuredMenu.items.contains { $0.title == newFileTitle })
+        XCTAssertNil(menuItem(in: configuredMenu, title: MenuCommand.copyShellPath.title))
+        let folded = try XCTUnwrap(configuredMenu.items.first { $0.title == appTitle }?.submenu)
+        let templates = try XCTUnwrap(folded.items.first { $0.title == newFileTitle }?.submenu)
+        XCTAssertEqual(templates.items.map(\.title), ([docx, xlsx] + FileTemplate.defaults).map(\.localizedDisplayName))
+        let newCustomFile = try XCTUnwrap(configuredMenu.items.first { $0.title == "New docx" })
+        XCTAssertEqual(finder.documentationAction(
+            for: proxyItem(for: newCustomFile), currentSelectedURLs: [selected], currentTargetedURL: directory
+        )?.token, .template(docx.id))
+
+        settings.preferences.foldedMenuGroups.remove(.newFile)
+        settings.preferences.topLevelShortcutTemplateIDs.remove(docx.id)
+        settings.waitForPendingSaves()
+        let updatedMenu = finder.documentationMenu(context: context)
+        XCTAssertNotNil(updatedMenu.items.first { $0.title == newFileTitle }?.submenu)
+        XCTAssertFalse(updatedMenu.items.contains { $0.title == appTitle || $0.title == "New docx" })
+        XCTAssertTrue(updatedMenu.items.contains { $0.title == "New xlsx" })
+
+        pasteboard.clearContents()
+        let restartedReader = FinderMenuSyncStore.Reader(cacheFileURL: cacheURL, pasteboardName: pasteboard.name)
+        let restarted = FinderSync(
+            documentationStore: demoStore(in: directory, language: .english),
+            loadFinderMenuSnapshot: restartedReader.snapshot
+        )
+        XCTAssertEqual(restarted.documentationMenu(context: context).items.map(\.title), updatedMenu.items.map(\.title))
+
+        settings.reset()
+        settings.waitForPendingSaves()
+        XCTAssertEqual(restarted.documentationMenu(context: context).items.map(\.title), defaultMenu.items.map(\.title))
+        XCTAssertNil(menuItem(in: restarted.documentationMenu(context: context), title: docx.displayName))
+    }
+
+    func testFinderMenuFallbackKeepsPrivateSettingsOutOfTheSnapshotAndRejectsAnUnknownVersion() throws {
+        let directory = try menuFixtureDirectory()
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("clickmate-menu-snapshot-tests-\(UUID().uuidString)"))
+        let cacheURL = directory.appendingPathComponent("finder-menu-cache.json")
+        defer { pasteboard.clearContents() }
+
+        let privateContent = "confidential template body " + UUID().uuidString
+        let path = "/private/monitored-folder"
+        var preferences = ClickMatePreferences.defaults
+        preferences.templates = [
+            FileTemplate(id: "custom-docx", displayName: "docx", fileExtension: "private-ext",
+                         defaultBasename: "Private Filename", contents: privateContent)
+        ]
+        preferences.monitoredFolderPaths = [path]
+        preferences.monitoredFolderBookmarks = [path: Data(privateContent.utf8)]
+        preferences.pinnedApplicationPaths = ["/Applications/Private.app"]
+        preferences.foldedMenuGroups = [.newFile]
+        preferences.topLevelShortcutTemplateIDs = ["custom-docx"]
+        XCTAssertTrue(FinderMenuSyncStore.publish(preferences: preferences, pasteboardName: pasteboard.name))
+
+        let payload = try XCTUnwrap(pasteboard.data(forType: FinderMenuSyncStore.pasteboardType))
+        let json = String(decoding: payload, as: UTF8.self)
+        for value in [privateContent, Data(privateContent.utf8).base64EncodedString(), path, "private-ext",
+                      "Private Filename", "Private.app", "monitoredFolderBookmarks", "quickFeatureSettings"] {
+            XCTAssertFalse(json.contains(value), value)
+        }
+        let snapshot = try XCTUnwrap(FinderMenuSyncStore.synchronizedSnapshot(cacheFileURL: cacheURL, pasteboardName: pasteboard.name))
+        let projected = snapshot.applying(to: .defaults)
+        XCTAssertEqual(projected.templates.map(\.id), ["custom-docx"])
+        XCTAssertEqual(projected.templates.map(\.displayName), ["docx"])
+        XCTAssertEqual(projected.templates.map(\.contents), [""])
+
+        var unknown = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        unknown["version"] = Int.max
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setData(try JSONSerialization.data(withJSONObject: unknown), forType: FinderMenuSyncStore.pasteboardType))
+        XCTAssertEqual(FinderMenuSyncStore.synchronizedSnapshot(cacheFileURL: cacheURL, pasteboardName: pasteboard.name), snapshot)
+        pasteboard.clearContents()
+        XCTAssertEqual(FinderMenuSyncStore.synchronizedSnapshot(cacheFileURL: cacheURL, pasteboardName: pasteboard.name), snapshot)
+    }
+
     func testProxyMenuItemRecoversHashActionAndSnapshotWithoutRepresentedObject() throws {
         let directory = try menuFixtureDirectory()
         let file = directory.appendingPathComponent("Selected.txt")

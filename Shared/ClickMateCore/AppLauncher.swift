@@ -167,6 +167,185 @@ enum FinderFolderSyncStore {
     }
 }
 
+/// Display settings for installations without a shared App Group. The main app
+/// resolves template IDs against its own preferences when handling actions.
+struct FinderMenuSyncSnapshot: Codable, Equatable {
+    struct Template: Codable, Equatable {
+        let id: String
+        let displayName: String
+
+        var menuTemplate: FileTemplate {
+            FileTemplate(id: id, displayName: displayName, fileExtension: "", defaultBasename: "Untitled", contents: "")
+        }
+    }
+
+    static let currentVersion = 1
+
+    let version: Int
+    let enabledCommands: Set<MenuCommand>
+    let menuCommandOrder: [MenuCommand]
+    let foldedMenuGroups: Set<MenuCommandGroup>
+    let topLevelShortcutCommands: Set<MenuCommand>
+    let topLevelShortcutTemplateIDs: Set<String>
+    let removedMenuCommands: Set<MenuCommand>
+    let templates: [Template]
+    let detectedApplicationOrder: [String]
+    let removedDetectedApplicationBundleIDs: Set<String>
+    let language: AppLanguage
+    let finderToolsEnabled: Bool
+
+    init(preferences: ClickMatePreferences) {
+        version = Self.currentVersion
+        enabledCommands = preferences.enabledCommands
+        menuCommandOrder = preferences.menuCommandOrder
+        foldedMenuGroups = preferences.foldedMenuGroups
+        topLevelShortcutCommands = preferences.topLevelShortcutCommands
+        topLevelShortcutTemplateIDs = preferences.topLevelShortcutTemplateIDs
+        removedMenuCommands = preferences.removedMenuCommands
+        templates = preferences.templates.map { Template(id: $0.id, displayName: $0.displayName) }
+        detectedApplicationOrder = preferences.detectedApplicationOrder
+        removedDetectedApplicationBundleIDs = preferences.removedDetectedApplicationBundleIDs
+        language = preferences.language
+        finderToolsEnabled = preferences.finderToolsEnabled
+    }
+
+    func applying(to preferences: ClickMatePreferences) -> ClickMatePreferences {
+        var updated = preferences
+        updated.enabledCommands = enabledCommands.subtracting(removedMenuCommands)
+        updated.menuCommandOrder = ClickMatePreferences.normalizedMenuCommandOrder(menuCommandOrder)
+        updated.foldedMenuGroups = foldedMenuGroups
+        updated.topLevelShortcutCommands = topLevelShortcutCommands.subtracting(removedMenuCommands)
+        updated.topLevelShortcutTemplateIDs = topLevelShortcutTemplateIDs.intersection(templates.map(\.id))
+        updated.removedMenuCommands = removedMenuCommands
+        updated.templates = templates.map(\.menuTemplate)
+        updated.detectedApplicationOrder = AppDetector.normalizedApplicationOrder(detectedApplicationOrder)
+        updated.removedDetectedApplicationBundleIDs = removedDetectedApplicationBundleIDs.intersection(AppDetector.defaultApplicationOrder)
+        updated.language = language
+        updated.finderToolsEnabled = finderToolsEnabled
+        return updated
+    }
+
+    fileprivate var isValid: Bool {
+        version == Self.currentVersion
+            && Set(templates.map(\.id)).count == templates.count
+            && templates.allSatisfy {
+                !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && !$0.id.contains("\0")
+                    && $0.menuTemplate.validationError == nil
+            }
+    }
+}
+
+enum FinderMenuSyncStore {
+    static let notificationName = "\(AppConstants.bundleIdentifier).finderMenuChanged"
+    static let pasteboardName = NSPasteboard.Name("\(AppConstants.bundleIdentifier).finder-menu")
+    static let pasteboardType = NSPasteboard.PasteboardType("\(AppConstants.bundleIdentifier).finder-menu+json")
+    private static let maximumPayloadSize = 256 * 1024
+
+    static var defaultCacheFileURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ClickMate", isDirectory: true)
+            .appendingPathComponent("FinderMenuSync.json")
+    }
+
+    @discardableResult
+    static func publish(
+        preferences: ClickMatePreferences,
+        pasteboardName: NSPasteboard.Name = pasteboardName
+    ) -> Bool {
+        let snapshot = FinderMenuSyncSnapshot(preferences: preferences)
+        guard snapshot.isValid,
+              let data = try? JSONEncoder().encode(snapshot), data.count <= maximumPayloadSize
+        else { return false }
+
+        let pasteboard = NSPasteboard(name: pasteboardName)
+        if decode(pasteboard.data(forType: pasteboardType)) == snapshot { return true }
+        pasteboard.clearContents()
+        guard pasteboard.setData(data, forType: pasteboardType) else { return false }
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(notificationName as CFString), nil, nil, true
+        )
+        return true
+    }
+
+    static func synchronizedSnapshot(
+        cacheFileURL: URL = defaultCacheFileURL,
+        pasteboardName: NSPasteboard.Name = pasteboardName
+    ) -> FinderMenuSyncSnapshot? {
+        Reader(cacheFileURL: cacheFileURL, pasteboardName: pasteboardName).snapshot()
+    }
+
+    /// Finder calls this on the main queue. Decode only when the pasteboard changes.
+    final class Reader {
+        private let cacheFileURL: URL
+        private let pasteboard: NSPasteboard
+        private var didLoadCache = false
+        private var lastChangeCount: Int?
+        private var lastSnapshot: FinderMenuSyncSnapshot?
+        private var cachedSnapshot: FinderMenuSyncSnapshot?
+
+        init(
+            cacheFileURL: URL = FinderMenuSyncStore.defaultCacheFileURL,
+            pasteboardName: NSPasteboard.Name = FinderMenuSyncStore.pasteboardName
+        ) {
+            self.cacheFileURL = cacheFileURL
+            pasteboard = NSPasteboard(name: pasteboardName)
+        }
+
+        func snapshot() -> FinderMenuSyncSnapshot? {
+            let changeCount = pasteboard.changeCount
+            if changeCount == lastChangeCount { return lastSnapshot }
+            if !didLoadCache {
+                cachedSnapshot = FinderMenuSyncStore.loadCachedSnapshot(from: cacheFileURL)
+                lastSnapshot = cachedSnapshot
+                didLoadCache = true
+            }
+
+            let data = pasteboard.data(forType: pasteboardType)
+            // A publisher may be between clearing the board and setting its data.
+            // Only memoize a change count after reading a valid publication.
+            if let data, let published = FinderMenuSyncStore.decode(data) {
+                lastChangeCount = changeCount
+                if published != cachedSnapshot, FinderMenuSyncStore.writeCache(data, to: cacheFileURL) {
+                    cachedSnapshot = published
+                }
+                lastSnapshot = published
+            }
+            return lastSnapshot
+        }
+    }
+
+    private static func decode(_ data: Data?) -> FinderMenuSyncSnapshot? {
+        guard let data, data.count <= maximumPayloadSize,
+              let snapshot = try? JSONDecoder().decode(FinderMenuSyncSnapshot.self, from: data),
+              snapshot.isValid else { return nil }
+        return snapshot
+    }
+
+    private static func loadCachedSnapshot(from url: URL) -> FinderMenuSyncSnapshot? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        return decode(try? file.read(upToCount: maximumPayloadSize + 1))
+    }
+
+    private static func writeCache(_ data: Data, to url: URL) -> Bool {
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return true
+        } catch {
+            Logger(subsystem: AppConstants.bundleIdentifier, category: "FinderSync")
+                .error("Could not persist Finder menu settings")
+            return false
+        }
+    }
+}
+
 enum PinnedApplicationSyncStore {
     static let notificationName = "\(AppConstants.bundleIdentifier).pinnedApplicationsChanged"
     static let pasteboardName = NSPasteboard.Name("\(AppConstants.bundleIdentifier).pinned-applications")

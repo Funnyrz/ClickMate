@@ -457,7 +457,8 @@ final class PreferencesStore: ObservableObject {
 
     private let fileURL: URL
     private let allowsWrites: Bool
-    private let publishesPinnedApplications: Bool
+    private let publishesFinderFallbacks: Bool
+    private let publishFinderMenu: ((ClickMatePreferences) -> Void)?
     private let saveQueue = DispatchQueue(label: "\(AppConstants.bundleIdentifier).preferences.save")
     private let persistence: Persistence
     private let reference = StoreReference()
@@ -469,11 +470,23 @@ final class PreferencesStore: ObservableObject {
         return (try? JSONDecoder().decode(ClickMatePreferences.self, from: data)) != nil
     }
 
-    init(fileURL: URL = PreferencesStore.sharedPreferencesURL, allowsWrites: Bool = true) {
+    init(
+        fileURL: URL = PreferencesStore.sharedPreferencesURL,
+        allowsWrites: Bool = true,
+        publishFinderMenu: ((ClickMatePreferences) -> Void)? = nil
+    ) {
         self.fileURL = fileURL
         self.allowsWrites = allowsWrites
-        self.publishesPinnedApplications = allowsWrites
+        let publishesFinderFallbacks = allowsWrites
             && fileURL.standardizedFileURL == Self.fallbackPreferencesURL.standardizedFileURL
+        self.publishesFinderFallbacks = publishesFinderFallbacks
+        if allowsWrites, let publishFinderMenu {
+            self.publishFinderMenu = publishFinderMenu
+        } else if publishesFinderFallbacks {
+            self.publishFinderMenu = { FinderMenuSyncStore.publish(preferences: $0) }
+        } else {
+            self.publishFinderMenu = nil
+        }
         if allowsWrites, fileURL.standardizedFileURL == Self.sharedPreferencesURL.standardizedFileURL {
             Self.migrateFallbackPreferencesIfNeeded(to: fileURL)
         }
@@ -482,9 +495,11 @@ final class PreferencesStore: ObservableObject {
         self.storageState = loaded.state
         self.persistence = Persistence(fileURL: fileURL, state: loaded.state)
         reference.store = self
-        if !loaded.state.isCorrupt { publishPinnedApplicationsIfNeeded(loaded.preferences) }
+        if !loaded.state.isCorrupt { publishFinderPathsIfNeeded(loaded.preferences) }
         if allowsWrites, loaded.state == .firstRun || loaded.didMigrate {
             saveSynchronously(preferences, successState: loaded.state == .firstRun ? .firstRun : .loaded)
+        } else if loaded.state == .loaded {
+            self.publishFinderMenu?(loaded.preferences)
         }
     }
 
@@ -513,10 +528,7 @@ final class PreferencesStore: ObservableObject {
     }
 
     func waitForPendingSaves() {
-        storageState = saveQueue.sync { persistence.state }
-        if storageState == .loaded || storageState == .firstRun {
-            publishPinnedApplicationsIfNeeded(preferences)
-        }
+        applySaveState()
     }
 
     func retrySave() {
@@ -593,19 +605,25 @@ final class PreferencesStore: ObservableObject {
             persistence.write(preferences, allowCorruptOverwrite: allowCorruptOverwrite, preserveBackup: preserveBackup, successState: successState)
         }
         applySaveState()
-        if succeeded { publishPinnedApplicationsIfNeeded(preferences) }
+        if succeeded { publishFinderPathsIfNeeded(preferences) }
         return succeeded
     }
 
     private func applySaveState() {
-        storageState = saveQueue.sync { persistence.state }
+        let (state, savedPreferences) = saveQueue.sync {
+            let savedPreferences = persistence.pendingFinderMenuPreferences
+            persistence.pendingFinderMenuPreferences = nil
+            return (persistence.state, savedPreferences)
+        }
+        storageState = state
+        if let savedPreferences { publishFinderMenu?(savedPreferences) }
         if storageState == .loaded || storageState == .firstRun {
-            publishPinnedApplicationsIfNeeded(preferences)
+            publishFinderPathsIfNeeded(preferences)
         }
     }
 
-    private func publishPinnedApplicationsIfNeeded(_ preferences: ClickMatePreferences) {
-        guard publishesPinnedApplications else { return }
+    private func publishFinderPathsIfNeeded(_ preferences: ClickMatePreferences) {
+        guard publishesFinderFallbacks else { return }
         PinnedApplicationSyncStore.publish(paths: preferences.pinnedApplicationPaths)
         FinderFolderSyncStore.publish(preferences: preferences)
     }
@@ -618,6 +636,7 @@ final class PreferencesStore: ObservableObject {
         let fileURL: URL
         let backupURL: URL
         var state: StorageState
+        var pendingFinderMenuPreferences: ClickMatePreferences?
 
         init(fileURL: URL, state: StorageState) {
             self.fileURL = fileURL
@@ -655,6 +674,7 @@ final class PreferencesStore: ObservableObject {
                 }
                 try data.write(to: fileURL, options: .atomic)
                 state = successState
+                pendingFinderMenuPreferences = preferences
                 PreferencesChangeNotifier.post()
                 return true
             } catch {

@@ -116,6 +116,7 @@ class FinderSync: FIFinderSync {
     private var nextMenuActionTag = 1
     private lazy var runtimeReporter = FinderExtensionRuntimeReporter()
     private lazy var sharedContainerAvailable = ApplicationGroupAccessPolicy.sharedContainerURL() != nil
+    private var loadFinderMenuSnapshot: (() -> FinderMenuSyncSnapshot?)?
     private let monitoredFolderAccess = FinderSyncFolderAccess()
     private var discoveredDirectoryURLs: Set<URL> = []
     private var synchronizedDirectoryURLs: Set<URL> = []
@@ -127,9 +128,13 @@ class FinderSync: FIFinderSync {
 
     /// Native documentation fixtures use an isolated, read-only store and never
     /// install Finder observers or publish extension runtime state.
-    init(documentationStore: PreferencesStore) {
+    init(
+        documentationStore: PreferencesStore,
+        loadFinderMenuSnapshot: (() -> FinderMenuSyncSnapshot?)? = nil
+    ) {
         super.init()
         store = documentationStore
+        self.loadFinderMenuSnapshot = loadFinderMenuSnapshot
         documentationAppearance = .light
         // Use the same SF Symbol fallbacks as a freshly opened production menu,
         // without scheduling lookups of applications installed on this Mac.
@@ -169,6 +174,11 @@ class FinderSync: FIFinderSync {
         L10n.languageProvider = { [weak self] in
             self?.store.preferences.language ?? .system
         }
+        if !sharedContainerAvailable {
+            let reader = FinderMenuSyncStore.Reader()
+            loadFinderMenuSnapshot = { reader.snapshot() }
+        }
+        applyFinderMenuFallback()
         applyPinnedApplicationFallback()
         observePreferenceChanges()
         refreshMonitoredDirectoriesFromPreferences()
@@ -187,6 +197,11 @@ class FinderSync: FIFinderSync {
             CFNotificationCenterGetDarwinNotifyCenter(),
             Unmanaged.passUnretained(self).toOpaque(),
             CFNotificationName(FinderFolderSyncStore.notificationName as CFString), nil
+        )
+        CFNotificationCenterRemoveObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            CFNotificationName(FinderMenuSyncStore.notificationName as CFString), nil
         )
         CFNotificationCenterRemoveObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
@@ -235,6 +250,7 @@ class FinderSync: FIFinderSync {
     }
 
     private func configuredMenu(context: FinderContext) -> NSMenu {
+        applyFinderMenuFallback()
         menuActions.removeAll(keepingCapacity: true)
 
         let rootMenu = NSMenu(title: L10n.string("app.name"))
@@ -245,9 +261,18 @@ class FinderSync: FIFinderSync {
 
     private func updateMonitoredDirectories() {
         store.reload()
+        applyFinderMenuFallback()
         applyPinnedApplicationFallback()
         refreshMonitoredDirectoriesFromPreferences()
         preloadApplicationIcons()
+    }
+
+    private func applyFinderMenuFallback() {
+        guard let snapshot = loadFinderMenuSnapshot?() else { return }
+        let preferences = snapshot.applying(to: store.preferences)
+        if preferences != store.preferences {
+            store.replaceLoadedPreferences(preferences)
+        }
     }
 
     private func applyPinnedApplicationFallback() {
@@ -314,19 +339,25 @@ class FinderSync: FIFinderSync {
         for notificationName in [
             PreferencesChangeNotifier.name,
             PinnedApplicationSyncStore.notificationName,
-            FinderFolderSyncStore.notificationName
+            FinderFolderSyncStore.notificationName,
+            FinderMenuSyncStore.notificationName
         ] {
             CFNotificationCenterAddObserver(
                 CFNotificationCenterGetDarwinNotifyCenter(),
                 observer,
-                { _, observer, _, _, _ in
+                { _, observer, name, _, _ in
                     guard let observer else { return }
                     let observerAddress = Int(bitPattern: observer)
+                    let isMenuUpdate = name?.rawValue as String? == FinderMenuSyncStore.notificationName
                     DispatchQueue.main.async {
                         let finderSync = Unmanaged<FinderSync>
                             .fromOpaque(UnsafeRawPointer(bitPattern: observerAddress)!)
                             .takeUnretainedValue()
-                        finderSync.updateMonitoredDirectories()
+                        if isMenuUpdate {
+                            finderSync.applyFinderMenuFallback()
+                        } else {
+                            finderSync.updateMonitoredDirectories()
+                        }
                     }
                 },
                 notificationName as CFString,
@@ -720,6 +751,7 @@ class FinderSync: FIFinderSync {
             "Received Finder menu action tag=\(sender.tag, privacy: .public), hasRepresentedObject=\(sender.representedObject != nil, privacy: .public)"
         )
         store.reload()
+        applyFinderMenuFallback()
         guard store.preferences.finderToolsEnabled else {
             logger.notice("Rejected Finder menu action because Finder tools are disabled")
             return
@@ -782,7 +814,8 @@ class FinderSync: FIFinderSync {
     }
 
     private func createFile(templateID: String, context: FinderContext) {
-        guard store.preferences.templates.contains(where: { $0.id == templateID }),
+        guard isEnabled(.newFile),
+              store.preferences.templates.contains(where: { $0.id == templateID }),
               let directory = context.destinationDirectory
         else {
             notifyFailure("notification.createFailed")

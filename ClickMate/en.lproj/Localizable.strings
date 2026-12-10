@@ -295,7 +295,7 @@
 "permissions.diskAccessStatusUnavailable" = "Unavailable";
 "permissions.diskAccessStatusUnknown" = "Unknown";
 "permissions.temporarySignatureWarning" = "This build does not have a stable distribution signing identity. macOS may require Accessibility, Screen Recording, and Full Disk Access again after rebuilding or reinstalling.";
-"permissions.sharedContainerUnavailable" = "App Group is unavailable. Explicitly selected folders can sync separately; other Finder menu settings use the defaults. Extension status and coverage cannot be verified here.";
+"permissions.sharedContainerUnavailable" = "App Group is unavailable. Finder menu settings and explicitly selected folders sync through a local channel. Extension status and coverage cannot be verified here.";
 "permissions.finderRuntimeUnavailableStatus" = "Extension status sharing unavailable in this build";
 "permissions.fullDiskAccessManualVerificationStatus" = "System managed · unverified";
 "permissions.fullDiskAccessManualVerificationDetail" = "Confirm ClickMate in System Settings → Privacy & Security → Full Disk Access. After a change, quit and reopen ClickMate and reload Finder Extension. Process restarts and successful file actions cannot confirm Full Disk Access; a file action verifies only its target directory.";
